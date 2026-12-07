@@ -83,12 +83,14 @@ let christmasAudioContext = null;
 const participant = {
     groupId: null,
     groupName: "",
+    recipientsPerMember: null,
+    requiresPersonalInvite: false,
     memberId: null,
     firstName: "",
     wishes: [],
-       hasPartner: null,
+    hasPartner: null,
     partnerId: null,
-       partnerName: "",
+    partnerName: "",
     registrationCompletedAt: null
 };
 
@@ -184,6 +186,13 @@ async function restoreExistingRegistration() {
 
     }
 
+    if (participant.requiresPersonalInvite) {
+
+    wishesSection.classList.remove("hidden");
+    return true;
+
+}
+
     if (participant.wishes.length < 2 ||
         participant.wishes.length > 3) {
 
@@ -220,12 +229,12 @@ continueButton.addEventListener("click", async function () {
     continueButton.disabled = true;
     continueButton.textContent = "Vérification...";
 
-    const { data, error } = await supabaseClient.rpc(
-        "find_group_by_invite_code",
-        {
-            code: familyCode
-        }
-    );
+   const { data, error } = await supabaseClient.rpc(
+    "find_group_by_invite_code_v2",
+    {
+        code: familyCode
+    }
+);
 
     continueButton.disabled = false;
     continueButton.textContent = "Continuer";
@@ -253,7 +262,14 @@ continueButton.addEventListener("click", async function () {
 
     participant.groupId = group.id;
     participant.groupName = group.name;
+    participant.recipientsPerMember = null;
+participant.requiresPersonalInvite =
+    group.requires_personal_invite;
 
+firstNameInput.value = group.personal_name || "";
+
+firstNameInput.readOnly =
+    participant.requiresPersonalInvite;
     console.log("Groupe trouvé :", group);
 
     continueButton.disabled = true;
@@ -313,16 +329,20 @@ registerButton.addEventListener("click", async function () {
         return;
     }
 
-const { data, error } = await supabaseClient
-    .rpc("register_member_by_invite_code", {
-        p_invite_code: document
-            .getElementById("familyCode")
-            .value
-            .trim(),
+const inviteCode = familyCodeInput.value.trim();
 
-        p_first_name: firstName
-    })
-    .single();
+const { data, error } = participant.requiresPersonalInvite
+    ? await supabaseClient
+        .rpc("claim_personal_invitation", {
+            p_invite_code: inviteCode
+        })
+        .single()
+    : await supabaseClient
+        .rpc("register_member_by_invite_code", {
+            p_invite_code: inviteCode,
+            p_first_name: firstName
+        })
+        .single();
 
 if (error) {
     console.error("Erreur création du membre :", error);
@@ -347,7 +367,9 @@ if (error) {
     return;
 }
 
-    participant.firstName = firstName;
+    participant.firstName = participant.requiresPersonalInvite
+    ? data.first_name
+    : firstName;
     participant.memberId = data.id;
     participant.hasPartner = data.has_partner;
     participant.partnerId = data.partner_id;
@@ -359,7 +381,7 @@ if (error) {
     );
 
     wishesTitle.textContent =
-        `Les idées cadeaux de ${firstName} 🎁`;
+        `Les idées cadeaux de ${participant.firstName} 🎁`;
 
     registerSection.classList.add("hidden");
     wishesSection.classList.remove("hidden");
@@ -423,6 +445,35 @@ if (error) {
     return;
 }
 
+if (participant.requiresPersonalInvite) {
+
+    saveWishesButton.disabled = true;
+
+    try {
+
+        await completeRegistration();
+
+        wishesSection.classList.add("hidden");
+        showSummary();
+
+    } catch (error) {
+
+        console.error("Erreur validation inscription :", error);
+
+        wishesError.textContent =
+            "Impossible de valider ton inscription. Réessaie.";
+
+        wishesError.classList.remove("hidden");
+
+    } finally {
+
+        saveWishesButton.disabled = false;
+
+    }
+
+    return;
+}
+
     console.log(
         "Souhaits enregistrés :",
         data
@@ -460,9 +511,11 @@ async function loadMyGiftRecipients() {
             throw error;
         }
 
-        if (!data || data.length !== 2) {
-            throw new Error("Deux destinataires étaient attendus.");
-        }
+        if (!Array.isArray(data) ||
+    data.length !== participant.recipientsPerMember) {
+    throw new Error("Nombre de destinataires incorrect.");
+}
+        
 
         data.forEach(function (recipient) {
 
@@ -536,9 +589,12 @@ item.append(label, status, button);
 
         });
 
-        giftResultsStatus.textContent =
-            "Voici les deux personnes à qui tu offres un cadeau.";
-                    return true;
+giftResultsStatus.textContent =
+    participant.recipientsPerMember === 1
+        ? "Voici la personne à qui tu offres un cadeau."
+        : "Voici les deux personnes à qui tu offres un cadeau.";
+
+return true;
 
     } catch (error) {
 
@@ -569,6 +625,29 @@ async function loadOrganizerDashboard() {
         if (error) {
             throw error;
         }
+
+        let expectedCount = null;
+
+if (participant.requiresPersonalInvite) {
+
+    const { data: expected, error: expectedError } =
+        await supabaseClient.rpc(
+            "get_expected_registration_count",
+            {
+                p_group_id: participant.groupId
+            }
+        );
+
+    if (expectedError) {
+        throw expectedError;
+    }
+
+    if (!Number.isInteger(expected) || expected < 3) {
+        throw new Error("Nombre d'invitations invalide.");
+    }
+
+    expectedCount = expected;
+}
 
         let readyCount = 0;
 
@@ -613,13 +692,20 @@ async function loadOrganizerDashboard() {
             `complète${readyCount === 1 ? "" : "s"}`;
 
         const enoughRecipients = data.every(function (member) {
-            return member.eligible_recipient_count >= 2;
+           return member.eligible_recipient_count >=
+    participant.recipientsPerMember;
         });
 
         let message;
         let canAttemptDraw = false;
 
-        if (count < 3) {
+        if (expectedCount !== null && count !== expectedCount) {
+
+    message =
+        `${count}/${expectedCount} participants inscrits. ` +
+        "Toutes les inscriptions sont nécessaires.";
+
+} else if (count < 3) {
 
             message = "Il faut au moins trois participants pour un tirage.";
 
@@ -630,7 +716,7 @@ async function loadOrganizerDashboard() {
         } else if (!enoughRecipients) {
 
             message =
-                "Au moins une personne a moins de deux destinataires autorisés. " +
+"Au moins une personne n'a pas assez de destinataires autorisés. " +
                 "D’autres inscriptions sont nécessaires.";
 
         } else {
@@ -673,7 +759,7 @@ async function loadDrawStatus() {
     try {
 
         const { data, error } = await supabaseClient
-            .rpc("get_group_draw_status", {
+            .rpc("get_group_draw_status_v2", {
                 p_group_id: participant.groupId
             })
             .single();
@@ -681,6 +767,13 @@ async function loadDrawStatus() {
         if (error) {
             throw error;
         }
+
+        if (![1, 2].includes(data.recipients_per_member)) {
+    throw new Error("Configuration du groupe invalide.");
+}
+
+participant.recipientsPerMember =
+    data.recipients_per_member;
 editWishesButton.disabled = Boolean(data.drawn_at);
         let registrationProgress = null;
 
@@ -708,14 +801,14 @@ editWishesButton.disabled = Boolean(data.drawn_at);
             if (member.gifts_revealed_at) {
 
                 drawStatus.textContent =
-                    "Retrouve les deux personnes que tu vas gâter 🎁";
+                    "Retrouve ton tirage 🎁";
 
                 await loadMyGiftRecipients();
 
             } else {
 
                 drawStatus.textContent =
-                    "Le tirage est prêt : à toi de découvrir tes deux personnes !";
+                    "Le tirage est prêt : à toi de découvrir la surprise !";
 
                 revealPanel.classList.remove("hidden");
 
@@ -1129,7 +1222,8 @@ revealButton.addEventListener("click", async function () {
     prepareChristmasAudio();
     revealButton.disabled = true;
     revealButton.textContent = "La surprise arrive…";
-    revealStatus.textContent = "Tes deux personnes vont se dévoiler !";
+    revealStatus.textContent = "La magie de Noël va opérer !";
+    ;
 
     drawResults.classList.add("hidden");
 
@@ -1810,17 +1904,19 @@ verifyLoginCodeButton.addEventListener("click", async function () {
             throw new Error("La connexion reste à vérifier.");
         }
 
-        Object.assign(participant, {
-            groupId: null,
-            groupName: "",
-            memberId: null,
-            firstName: "",
-            wishes: [],
-            hasPartner: null,
-            partnerId: null,
-            partnerName: "",
-            registrationCompletedAt: null
-        });
+Object.assign(participant, {
+    groupId: null,
+    groupName: "",
+    recipientsPerMember: null,
+    requiresPersonalInvite: false,
+    memberId: null,
+    firstName: "",
+    wishes: [],
+    hasPartner: null,
+    partnerId: null,
+    partnerName: "",
+    registrationCompletedAt: null
+});
 
         connected = true;
         pendingLoginEmail = "";
